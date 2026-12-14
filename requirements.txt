@@ -1,4 +1,7 @@
-
 numpy
-torch
-opencv-python
+pandas
+matplotlib
+fastapi
+uvicorn
+torch==2.6.0
+torchvision==0.21.0

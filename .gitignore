@@ -22,3 +22,25 @@
 # virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
 hs_err_pid*
 replay_pid*
+
+# Python environments
+venv/
+.venv/
+tfdata_env/
+
+# Dataset files
+data/raw/
+data/processed/
+*.tfrecords
+
+# Model outputs
+outputs/
+checkpoints/
+*.pth
+*.pt
+
+# Python cache
+__pycache__/
+*.pyc
+__pycache__/
+*.py[cod]
