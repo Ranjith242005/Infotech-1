@@ -1,2 +1,4 @@
+
 tensorflow==2.22.0
 tensorflow-datasets==4.9.10
+opencv-python==5.1.0.95
