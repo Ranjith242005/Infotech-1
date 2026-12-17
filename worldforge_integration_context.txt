@@ -1,0 +1,807 @@
+
+
+========== src\dit\model.py ==========
+
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class TimeEmbedding(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.SiLU(),
+            nn.Linear(dim * 2, dim)
+        )
+
+    def forward(self, timesteps):
+        half = self.dim // 2
+        frequencies = torch.exp(
+            -math.log(10000)
+            * torch.arange(half, device=timesteps.device).float()
+            / max(half - 1, 1)
+        )
+        angles = timesteps.float().unsqueeze(1) * frequencies.unsqueeze(0)
+        embedding = torch.cat(
+            [torch.sin(angles), torch.cos(angles)], dim=1
+        )
+        if embedding.shape[1] < self.dim:
+            embedding = F.pad(embedding, (0, self.dim - embedding.shape[1]))
+        return self.mlp(embedding)
+
+
+class ActionConditionedDiT(nn.Module):
+    def __init__(
+        self,
+        latent_channels=64,
+        context_frames=4,
+        action_dim=4,
+        hidden_dim=128,
+        depth=4,
+        num_heads=4,
+        patch_size=2
+    ):
+        super().__init__()
+
+        self.latent_channels = latent_channels
+        self.context_frames = context_frames
+        self.patch_size = patch_size
+
+        self.patch_embed = nn.Conv2d(
+            latent_channels * (context_frames + 1),
+            hidden_dim,
+            kernel_size=patch_size,
+            stride=patch_size
+        )
+
+        self.position_embedding = nn.Parameter(
+            torch.zeros(1, 64, hidden_dim)
+        )
+
+        self.time_embedding = TimeEmbedding(hidden_dim)
+
+        self.action_embedding = nn.Sequential(
+            nn.Linear(action_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim)
+        )
+
+        layer = nn.TransformerEncoderLayer(
+            d_model=hidden_dim,
+            nhead=num_heads,
+            dim_feedforward=hidden_dim * 4,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True
+        )
+
+        self.transformer = nn.TransformerEncoder(
+            layer, num_layers=depth
+        )
+
+        self.output_norm = nn.LayerNorm(hidden_dim)
+
+        self.output_projection = nn.ConvTranspose2d(
+            hidden_dim,
+            latent_channels,
+            kernel_size=patch_size,
+            stride=patch_size
+        )
+
+        nn.init.normal_(self.position_embedding, std=0.02)
+
+    def forward(self, context_latents, noisy_latents, timesteps, actions):
+        batch_size = noisy_latents.shape[0]
+
+        expected_context = (
+            batch_size,
+            self.context_frames,
+            self.latent_channels,
+            16,
+            16
+        )
+
+        if tuple(context_latents.shape) != expected_context:
+            raise ValueError(
+                f"Expected context {expected_context}, got {tuple(context_latents.shape)}"
+            )
+
+        if noisy_latents.shape != (
+            batch_size, self.latent_channels, 16, 16
+        ):
+            raise ValueError("Unexpected noisy latent shape.")
+
+        if actions.shape != (batch_size, 4):
+            raise ValueError("Actions must have shape [B, 4].")
+
+        if timesteps.ndim == 0:
+            timesteps = timesteps.expand(batch_size)
+
+        context = context_latents.reshape(
+            batch_size,
+            self.context_frames * self.latent_channels,
+            16,
+            16
+        )
+
+        combined = torch.cat([context, noisy_latents], dim=1)
+
+        tokens = self.patch_embed(combined)
+        height, width = tokens.shape[-2:]
+        tokens = tokens.flatten(2).transpose(1, 2)
+
+        condition = (
+            self.time_embedding(timesteps)
+            + self.action_embedding(actions)
+        )
+
+        tokens = (
+            tokens
+            + self.position_embedding
+            + condition.unsqueeze(1)
+        )
+
+        tokens = self.transformer(tokens)
+        tokens = self.output_norm(tokens)
+
+        tokens = tokens.transpose(1, 2).reshape(
+            batch_size, -1, height, width
+        )
+
+        return self.output_projection(tokens)
+
+
+if __name__ == "__main__":
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = ActionConditionedDiT().to(device)
+
+    context = torch.randn(2, 4, 64, 16, 16, device=device)
+    noisy = torch.randn(2, 64, 16, 16, device=device)
+    timestep = torch.randint(0, 1000, (2,), device=device)
+    action = torch.randn(2, 4, device=device)
+
+    output = model(context, noisy, timestep, action)
+    print("Context:", context.shape)
+    print("Predicted noise:", output.shape)
+    print("Device:", device)
+    print("DiT model test successful.")
+
+
+========== src\video_tokenizer.py ==========
+
+
+import torch
+import torch.nn as nn
+
+
+class VideoTokenizer(nn.Module):
+    def __init__(self, latent_channels=64):
+        super().__init__()
+
+        self.encoder = nn.Sequential(
+            nn.Conv2d(3, 32, 4, stride=2, padding=1),
+            nn.ReLU(),
+
+            nn.Conv2d(32, 64, 4, stride=2, padding=1),
+            nn.ReLU(),
+
+            nn.Conv2d(64, latent_channels, 3, padding=1),
+            nn.ReLU()
+        )
+
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose2d(
+                latent_channels, 64, 4,
+                stride=2, padding=1
+            ),
+            nn.ReLU(),
+
+            nn.ConvTranspose2d(
+                64, 32, 4,
+                stride=2, padding=1
+            ),
+            nn.ReLU(),
+
+            nn.Conv2d(32, 3, 3, padding=1),
+            nn.Sigmoid()
+        )
+
+    def encode(self, frames):
+        return self.encoder(frames)
+
+    def decode(self, latents):
+        return self.decoder(latents)
+
+    def forward(self, frames):
+        latents = self.encode(frames)
+        reconstructed = self.decode(latents)
+        return reconstructed, latents
+
+
+if __name__ == "__main__":
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
+
+    model = VideoTokenizer().to(device)
+
+    sample = torch.rand(2, 3, 64, 64).to(device)
+
+    reconstructed, latents = model(sample)
+
+    print("Device:", device)
+    print("Input shape:", sample.shape)
+    print("Latent shape:", latents.shape)
+    print("Reconstructed shape:", reconstructed.shape)
+    print("Tokenizer test completed!")
+
+
+========== src\dit\train.py ==========
+
+from pathlib import Path
+import sys
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from dit.dataset import WorldForgeDataset
+from dit.model import ActionConditionedDiT
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+DATA_PATH = ROOT / "data/processed/bair_train_500_latents.npz"
+OUTPUT_PATH = ROOT / "checkpoints/worldforge_dit_context4.pth"
+LOSS_PATH = ROOT / "outputs/worldforge_dit_context4_loss.npy"
+
+BATCH_SIZE = 4
+EPOCHS = 2
+LEARNING_RATE = 1e-4
+DIFFUSION_STEPS = 1000
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def train():
+    print("WorldForge Context-4 DiT Training")
+    print("Device:", DEVICE)
+
+    dataset = WorldForgeDataset(DATA_PATH, context_frames=4)
+
+    loader = DataLoader(
+        dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        num_workers=0,
+        pin_memory=(DEVICE.type == "cuda")
+    )
+
+    model = ActionConditionedDiT(
+        latent_channels=64,
+        context_frames=4,
+        action_dim=4,
+        hidden_dim=128,
+        depth=4,
+        num_heads=4,
+        patch_size=2
+    ).to(DEVICE)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=LEARNING_RATE
+    )
+
+    criterion = nn.MSELoss()
+
+    betas = torch.linspace(
+        1e-4, 0.02, DIFFUSION_STEPS, device=DEVICE
+    )
+    alphas = 1.0 - betas
+    alpha_bars = torch.cumprod(alphas, dim=0)
+
+    loss_history = []
+
+    print("Training samples:", len(dataset))
+    print("Batch size:", BATCH_SIZE)
+    print("Epochs:", EPOCHS)
+
+    for epoch in range(EPOCHS):
+        model.train()
+        total_loss = 0.0
+
+        for batch_index, (context, actions, target) in enumerate(loader):
+            context = context.to(DEVICE, non_blocking=True)
+            actions = actions.to(DEVICE, non_blocking=True)
+            target = target.to(DEVICE, non_blocking=True)
+
+            timesteps = torch.randint(
+                0, DIFFUSION_STEPS,
+                (target.shape[0],),
+                device=DEVICE
+            )
+
+            noise = torch.randn_like(target)
+
+            alpha_bar = alpha_bars[timesteps].view(-1, 1, 1, 1)
+
+            noisy_target = (
+                torch.sqrt(alpha_bar) * target
+                + torch.sqrt(1.0 - alpha_bar) * noise
+            )
+
+            optimizer.zero_grad(set_to_none=True)
+
+            predicted_noise = model(
+                context,
+                noisy_target,
+                timesteps,
+                actions
+            )
+
+            loss = criterion(predicted_noise, noise)
+            loss.backward()
+
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), max_norm=1.0
+            )
+
+            optimizer.step()
+            total_loss += loss.item()
+
+            if (batch_index + 1) % 250 == 0:
+                print(
+                    f"Epoch {epoch + 1}/{EPOCHS} | "
+                    f"Batch {batch_index + 1}/{len(loader)} | "
+                    f"Loss: {loss.item():.6f}"
+                )
+
+        average_loss = total_loss / len(loader)
+        loss_history.append(average_loss)
+
+        print(
+            f"Epoch {epoch + 1} completed | "
+            f"Average loss: {average_loss:.6f}"
+        )
+
+    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LOSS_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    torch.save({
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "epochs": EPOCHS,
+        "diffusion_steps": DIFFUSION_STEPS,
+        "latent_channels": 64,
+        "context_frames": 4,
+        "action_dim": 4,
+        "training_samples": len(dataset),
+        "loss_history": loss_history
+    }, OUTPUT_PATH)
+
+    np.save(LOSS_PATH, np.array(loss_history))
+
+    print("\nTRAINING COMPLETE")
+    print("Loss history:", loss_history)
+    print("Checkpoint:", OUTPUT_PATH)
+    print("Loss file:", LOSS_PATH)
+
+
+if __name__ == "__main__":
+    train()
+
+
+========== src\backend\server.py ==========
+
+import asyncio
+from pathlib import Path
+
+import cv2
+import av
+from aiohttp import web
+from aiortc import (
+    RTCPeerConnection,
+    RTCSessionDescription,
+    VideoStreamTrack,
+)
+
+BASE_DIR = Path(__file__).resolve().parents[2]
+FRAME_DIR = BASE_DIR / "data" / "processed" / "worldforge_frames"
+
+FPS = 10
+current_action = "IDLE"
+peer_connections = set()
+
+ALLOWED_ACTIONS = {
+    "IDLE",
+    "MOVE_FORWARD",
+    "MOVE_BACKWARD",
+    "TURN_LEFT",
+    "TURN_RIGHT",
+}
+
+
+@web.middleware
+async def cors_middleware(request, handler):
+    if request.method == "OPTIONS":
+        response = web.Response(status=204)
+    else:
+        response = await handler(request)
+
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return response
+
+
+def apply_action(frame, action):
+    height, width = frame.shape[:2]
+
+    if action == "MOVE_FORWARD":
+        scale, angle = 1.12, 0
+    elif action == "MOVE_BACKWARD":
+        scale, angle = 0.90, 0
+    elif action == "TURN_LEFT":
+        scale, angle = 1.0, 8
+    elif action == "TURN_RIGHT":
+        scale, angle = 1.0, -8
+    else:
+        return frame
+
+    matrix = cv2.getRotationMatrix2D(
+        (width / 2, height / 2), angle, scale
+    )
+    return cv2.warpAffine(frame, matrix, (width, height))
+
+
+class WorldForgeVideoTrack(VideoStreamTrack):
+    def __init__(self):
+        super().__init__()
+        self.frame_files = sorted(FRAME_DIR.glob("*.jpg"))
+        self.index = 0
+
+        if not self.frame_files:
+            raise RuntimeError(f"No JPG frames found in {FRAME_DIR}")
+
+    async def recv(self):
+        pts, time_base = await self.next_timestamp()
+
+        path = self.frame_files[self.index]
+        self.index = (self.index + 1) % len(self.frame_files)
+
+        image = await asyncio.to_thread(cv2.imread, str(path))
+
+        if image is None:
+            raise RuntimeError(f"Could not read frame: {path}")
+
+        image = apply_action(image, current_action)
+
+        frame = av.VideoFrame.from_ndarray(image, format="bgr24")
+        frame.pts = pts
+        frame.time_base = time_base
+        return frame
+
+
+async def home(request):
+    return web.json_response({
+        "project": "WorldForge",
+        "status": "running",
+        "webrtc_endpoint": "/offer",
+        "video_endpoint": "/video_feed",
+        "action_endpoint": "/action",
+        "current_action": current_action,
+    })
+
+
+async def set_action(request):
+    global current_action
+
+    try:
+        data = await request.json()
+        action = data.get("action", "IDLE")
+    except Exception:
+        return web.json_response(
+            {"error": "Expected JSON containing an action"},
+            status=400
+        )
+
+    if action not in ALLOWED_ACTIONS:
+        return web.json_response(
+            {"error": "Invalid action", "received": action},
+            status=400
+        )
+
+    current_action = action
+    print(f"Received action: {current_action}")
+
+    return web.json_response({
+        "status": "success",
+        "current_action": current_action
+    })
+
+
+async def offer(request):
+    params = await request.json()
+
+    if not params.get("sdp") or params.get("type") != "offer":
+        return web.json_response(
+            {"error": "A valid WebRTC offer is required"},
+            status=400
+        )
+
+    pc = RTCPeerConnection()
+    peer_connections.add(pc)
+
+    @pc.on("connectionstatechange")
+    async def on_connectionstatechange():
+        print("WebRTC connection:", pc.connectionState)
+        if pc.connectionState in ("failed", "closed", "disconnected"):
+            await pc.close()
+            peer_connections.discard(pc)
+
+    try:
+        pc.addTrack(WorldForgeVideoTrack())
+
+        await pc.setRemoteDescription(
+            RTCSessionDescription(
+                sdp=params["sdp"],
+                type=params["type"]
+            )
+        )
+
+        answer = await pc.createAnswer()
+        await pc.setLocalDescription(answer)
+
+        return web.json_response({
+            "sdp": pc.localDescription.sdp,
+            "type": pc.localDescription.type
+        })
+
+    except Exception as error:
+        await pc.close()
+        peer_connections.discard(pc)
+        print("WebRTC offer error:", error)
+
+        return web.json_response(
+            {"error": str(error)},
+            status=500
+        )
+
+
+async def video_feed(request):
+    response = web.StreamResponse(
+        headers={
+            "Content-Type": "multipart/x-mixed-replace; boundary=frame",
+            "Cache-Control": "no-cache",
+            "Access-Control-Allow-Origin": "*",
+        }
+    )
+
+    await response.prepare(request)
+    frame_files = sorted(FRAME_DIR.glob("*.jpg"))
+
+    if not frame_files:
+        await response.write_eof()
+        return response
+
+    try:
+        while True:
+            for path in frame_files:
+                image = await asyncio.to_thread(cv2.imread, str(path))
+
+                if image is None:
+                    continue
+
+                image = apply_action(image, current_action)
+                success, encoded = cv2.imencode(".jpg", image)
+
+                if success:
+                    await response.write(
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n"
+                        + encoded.tobytes()
+                        + b"\r\n"
+                    )
+
+                await asyncio.sleep(1 / FPS)
+
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass
+
+    return response
+
+
+async def cleanup(app):
+    for pc in list(peer_connections):
+        await pc.close()
+    peer_connections.clear()
+
+
+app = web.Application(middlewares=[cors_middleware])
+
+app.router.add_get("/", home)
+app.router.add_get("/video_feed", video_feed)
+app.router.add_post("/action", set_action)
+app.router.add_post("/offer", offer)
+
+app.on_shutdown.append(cleanup)
+
+
+if __name__ == "__main__":
+    print("WorldForge WebRTC server starting...")
+    web.run_app(app, host="0.0.0.0", port=8080)
+
+
+========== frontend\src\components\WorldCanvas.tsx ==========
+
+import { useEffect, useRef, useState } from "react";
+
+const SERVER = "http://localhost:8080";
+
+const KEY_ACTIONS: Record<string, string> = {
+  w: "MOVE_FORWARD",
+  a: "TURN_LEFT",
+  s: "MOVE_BACKWARD",
+  d: "TURN_RIGHT",
+};
+
+export default function WorldCanvas() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [status, setStatus] = useState("Connecting...");
+  const [action, setAction] = useState("IDLE");
+
+  useEffect(() => {
+    let active = true;
+    let animationId = 0;
+    let lastAction = "IDLE";
+
+    const canvas = canvasRef.current;
+    const video = videoRef.current;
+    if (!canvas || !video) return;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const sendAction = async (nextAction: string) => {
+      if (lastAction === nextAction) return;
+      lastAction = nextAction;
+      setAction(nextAction);
+
+      try {
+        await fetch(`${SERVER}/action`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: nextAction }),
+        });
+      } catch (error) {
+        console.error("Action error:", error);
+      }
+    };
+
+    const pc = new RTCPeerConnection();
+
+    pc.addTransceiver("video", { direction: "recvonly" });
+
+    pc.ontrack = (event) => {
+      video.srcObject = event.streams[0];
+      video.play().catch(console.error);
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (!active) return;
+      setStatus(pc.connectionState);
+    };
+
+    const connect = async () => {
+      try {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        // Wait for ICE candidates before sending the offer.
+        await new Promise<void>((resolve) => {
+          if (pc.iceGatheringState === "complete") {
+            resolve();
+            return;
+          }
+
+          const check = () => {
+            if (pc.iceGatheringState === "complete") {
+              pc.removeEventListener("icegatheringstatechange", check);
+              resolve();
+            }
+          };
+
+          pc.addEventListener("icegatheringstatechange", check);
+        });
+
+        const response = await fetch(`${SERVER}/offer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sdp: pc.localDescription?.sdp,
+            type: pc.localDescription?.type,
+          }),
+        });
+
+        if (!response.ok) {
+          throw new Error(await response.text());
+        }
+
+        await pc.setRemoteDescription(await response.json());
+      } catch (error) {
+        console.error("WebRTC error:", error);
+        if (active) setStatus("Connection failed");
+      }
+    };
+
+    const draw = () => {
+      if (!active) return;
+
+      if (video.readyState >= 2) {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      }
+
+      animationId = requestAnimationFrame(draw);
+    };
+
+    const keyDown = (event: KeyboardEvent) => {
+      const selected = KEY_ACTIONS[event.key.toLowerCase()];
+      if (selected) {
+        event.preventDefault();
+        void sendAction(selected);
+      }
+    };
+
+    const keyUp = (event: KeyboardEvent) => {
+      if (KEY_ACTIONS[event.key.toLowerCase()]) {
+        void sendAction("IDLE");
+      }
+    };
+
+    const resetAction = () => void sendAction("IDLE");
+
+    window.addEventListener("keydown", keyDown);
+    window.addEventListener("keyup", keyUp);
+    window.addEventListener("blur", resetAction);
+
+    void connect();
+    draw();
+
+    return () => {
+      active = false;
+      cancelAnimationFrame(animationId);
+      window.removeEventListener("keydown", keyDown);
+      window.removeEventListener("keyup", keyUp);
+      window.removeEventListener("blur", resetAction);
+      video.srcObject = null;
+      pc.close();
+    };
+  }, []);
+
+  return (
+    <main style={{ padding: 24, fontFamily: "Arial", color: "white", background: "#181818", minHeight: "100vh" }}>
+      <h1>WorldForge Live Sandbox</h1>
+      <p>Connection status: <strong>{status}</strong></p>
+      <p>Current action: <strong>{action}</strong></p>
+      <p>Controls: W = Forward | A = Left | S = Backward | D = Right</p>
+
+      <video ref={videoRef} autoPlay playsInline muted style={{ display: "none" }} />
+
+      <canvas
+        ref={canvasRef}
+        width={640}
+        height={480}
+        style={{ width: "100%", maxWidth: 800, background: "#111", border: "2px solid #555" }}
+      />
+    </main>
+  );
+}
