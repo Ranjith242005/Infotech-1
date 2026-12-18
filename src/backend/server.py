@@ -1,15 +1,21 @@
-
 import asyncio
 from pathlib import Path
 
 import cv2
+import av
 from aiohttp import web
+from aiortc import (
+    RTCPeerConnection,
+    RTCSessionDescription,
+    VideoStreamTrack,
+)
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 FRAME_DIR = BASE_DIR / "data" / "processed" / "worldforge_frames"
 
 FPS = 10
 current_action = "IDLE"
+peer_connections = set()
 
 ALLOWED_ACTIONS = {
     "IDLE",
@@ -30,14 +36,62 @@ async def cors_middleware(request, handler):
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-
     return response
+
+
+def apply_action(frame, action):
+    height, width = frame.shape[:2]
+
+    if action == "MOVE_FORWARD":
+        scale, angle = 1.12, 0
+    elif action == "MOVE_BACKWARD":
+        scale, angle = 0.90, 0
+    elif action == "TURN_LEFT":
+        scale, angle = 1.0, 8
+    elif action == "TURN_RIGHT":
+        scale, angle = 1.0, -8
+    else:
+        return frame
+
+    matrix = cv2.getRotationMatrix2D(
+        (width / 2, height / 2), angle, scale
+    )
+    return cv2.warpAffine(frame, matrix, (width, height))
+
+
+class WorldForgeVideoTrack(VideoStreamTrack):
+    def __init__(self):
+        super().__init__()
+        self.frame_files = sorted(FRAME_DIR.glob("*.jpg"))
+        self.index = 0
+
+        if not self.frame_files:
+            raise RuntimeError(f"No JPG frames found in {FRAME_DIR}")
+
+    async def recv(self):
+        pts, time_base = await self.next_timestamp()
+
+        path = self.frame_files[self.index]
+        self.index = (self.index + 1) % len(self.frame_files)
+
+        image = await asyncio.to_thread(cv2.imread, str(path))
+
+        if image is None:
+            raise RuntimeError(f"Could not read frame: {path}")
+
+        image = apply_action(image, current_action)
+
+        frame = av.VideoFrame.from_ndarray(image, format="bgr24")
+        frame.pts = pts
+        frame.time_base = time_base
+        return frame
 
 
 async def home(request):
     return web.json_response({
         "project": "WorldForge",
         "status": "running",
+        "webrtc_endpoint": "/offer",
         "video_endpoint": "/video_feed",
         "action_endpoint": "/action",
         "current_action": current_action,
@@ -71,34 +125,52 @@ async def set_action(request):
     })
 
 
-def apply_action(frame, action):
-    height, width = frame.shape[:2]
+async def offer(request):
+    params = await request.json()
 
-    if action == "MOVE_FORWARD":
-        matrix = cv2.getRotationMatrix2D(
-            (width / 2, height / 2), 0, 1.12
+    if not params.get("sdp") or params.get("type") != "offer":
+        return web.json_response(
+            {"error": "A valid WebRTC offer is required"},
+            status=400
         )
-        frame = cv2.warpAffine(frame, matrix, (width, height))
 
-    elif action == "MOVE_BACKWARD":
-        matrix = cv2.getRotationMatrix2D(
-            (width / 2, height / 2), 0, 0.90
+    pc = RTCPeerConnection()
+    peer_connections.add(pc)
+
+    @pc.on("connectionstatechange")
+    async def on_connectionstatechange():
+        print("WebRTC connection:", pc.connectionState)
+        if pc.connectionState in ("failed", "closed", "disconnected"):
+            await pc.close()
+            peer_connections.discard(pc)
+
+    try:
+        pc.addTrack(WorldForgeVideoTrack())
+
+        await pc.setRemoteDescription(
+            RTCSessionDescription(
+                sdp=params["sdp"],
+                type=params["type"]
+            )
         )
-        frame = cv2.warpAffine(frame, matrix, (width, height))
 
-    elif action == "TURN_LEFT":
-        matrix = cv2.getRotationMatrix2D(
-            (width / 2, height / 2), 8, 1.0
+        answer = await pc.createAnswer()
+        await pc.setLocalDescription(answer)
+
+        return web.json_response({
+            "sdp": pc.localDescription.sdp,
+            "type": pc.localDescription.type
+        })
+
+    except Exception as error:
+        await pc.close()
+        peer_connections.discard(pc)
+        print("WebRTC offer error:", error)
+
+        return web.json_response(
+            {"error": str(error)},
+            status=500
         )
-        frame = cv2.warpAffine(frame, matrix, (width, height))
-
-    elif action == "TURN_RIGHT":
-        matrix = cv2.getRotationMatrix2D(
-            (width / 2, height / 2), -8, 1.0
-        )
-        frame = cv2.warpAffine(frame, matrix, (width, height))
-
-    return frame
 
 
 async def video_feed(request):
@@ -110,9 +182,7 @@ async def video_feed(request):
         }
     )
 
-    # CORS header is now set BEFORE the stream starts.
     await response.prepare(request)
-
     frame_files = sorted(FRAME_DIR.glob("*.jpg"))
 
     if not frame_files:
@@ -122,24 +192,21 @@ async def video_feed(request):
     try:
         while True:
             for path in frame_files:
-                image = cv2.imread(str(path))
+                image = await asyncio.to_thread(cv2.imread, str(path))
 
                 if image is None:
                     continue
 
-                image = apply_action(image.copy(), current_action)
-
+                image = apply_action(image, current_action)
                 success, encoded = cv2.imencode(".jpg", image)
 
-                if not success:
-                    continue
-
-                await response.write(
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n\r\n"
-                    + encoded.tobytes()
-                    + b"\r\n"
-                )
+                if success:
+                    await response.write(
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n"
+                        + encoded.tobytes()
+                        + b"\r\n"
+                    )
 
                 await asyncio.sleep(1 / FPS)
 
@@ -149,13 +216,22 @@ async def video_feed(request):
     return response
 
 
+async def cleanup(app):
+    for pc in list(peer_connections):
+        await pc.close()
+    peer_connections.clear()
+
+
 app = web.Application(middlewares=[cors_middleware])
 
 app.router.add_get("/", home)
 app.router.add_get("/video_feed", video_feed)
 app.router.add_post("/action", set_action)
+app.router.add_post("/offer", offer)
+
+app.on_shutdown.append(cleanup)
 
 
 if __name__ == "__main__":
-    print("WorldForge video server starting...")
+    print("WorldForge WebRTC server starting...")
     web.run_app(app, host="0.0.0.0", port=8080)
